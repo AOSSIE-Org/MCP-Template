@@ -25,6 +25,7 @@ interface CacheEntry {
     catalog: Catalog;
     fetchedAt: number;
     etag: string | null;
+    target: string | null;
     source: CatalogSource;
 }
 
@@ -105,21 +106,23 @@ async function refresh(): Promise<Catalog> {
 
     for (const target of targets) {
         try {
-            const result = await loadWithRetry(target, entry?.etag ?? null);
+            const cached = entry?.target === target ? entry : null;
+            const result = await loadWithRetry(target, cached?.etag ?? null);
 
-            if (result === 'not-modified' && entry) {
-                entry = { ...entry, fetchedAt: Date.now(), source: 'remote' };
+            if (result === 'not-modified') {
+                if (!cached?.etag) throw new Error('HTTP 304 without a matching cached catalog');
+                entry = { ...cached, fetchedAt: Date.now(), source: 'remote' };
                 lastError = null;
                 log.debug('catalog unchanged (304)', { target: redactTarget(target) });
                 return entry.catalog;
             }
-            if (result === 'not-modified') continue;
 
             const catalog = parseCatalog(result.raw);
             entry = {
                 catalog,
                 fetchedAt: Date.now(),
                 etag: result.etag,
+                target,
                 source: asLocalPath(target) ? 'local' : 'remote'
             };
             lastError = null;
@@ -144,7 +147,7 @@ async function refresh(): Promise<Catalog> {
 
     try {
         const catalog = parseCatalog(SNAPSHOT);
-        entry = { catalog, fetchedAt: Date.now(), etag: null, source: 'snapshot' };
+        entry = { catalog, fetchedAt: Date.now(), etag: null, target: null, source: 'snapshot' };
         log.warn('serving bundled snapshot', { items: catalog.items.length });
         return catalog;
     } catch (err) {
