@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -122,6 +124,27 @@ test('search finds an entry by words from its title', async () => {
         result.results.some(hit => hit.id === sample.id),
         `expected ${sample.id} among the results for "${sampleQuery}"`
     );
+});
+
+test('the search tool keeps meaningful single-character terms in mixed queries', async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'mcp-search-test-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const path = join(directory, 'catalog.json');
+    await writeFile(path, JSON.stringify({
+        ...catalog,
+        items: [{ id: 'c-language', title: 'C language', summary: 'A language guide.' }]
+    }));
+
+    const fixtureClient = await connect({ AOSSIE_MCP_CATALOG_URL: path });
+    try {
+        const result = structured(await fixtureClient.callTool({
+            name: TOOLS.search,
+            arguments: { query: 'C code' }
+        }));
+        assert.deepEqual(result.results.map(hit => hit.id), ['c-language']);
+    } finally {
+        await fixtureClient.close();
+    }
 });
 
 test('search returns summaries, never bodies', async () => {
