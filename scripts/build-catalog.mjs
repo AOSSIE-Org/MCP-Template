@@ -160,6 +160,13 @@ for (const file of files) {
                 `(declared: ${[...categoryIds].join(', ') || 'none'})`
         );
     }
+    if (data.url) {
+        try {
+            new URL(data.url);
+        } catch {
+            errors.push(`${rel}: url "${data.url}" is not a valid URL`);
+        }
+    }
     if (!body) warnings.push(`${rel}: empty body`);
 
     const known = new Set(['id', 'title', 'summary', 'category', 'tags', 'url']);
