@@ -26,8 +26,18 @@ interface CacheEntry {
     fetchedAt: number;
     etag: string | null;
     target: string | null;
+    /** URL that actually answered with `etag`, after any redirects from `target`. */
+    etagUrl: string | null;
     source: CatalogSource;
 }
+
+/** A conditional request's validator and the one URL it may be sent to. */
+interface Validator {
+    etag: string;
+    url: string;
+}
+
+const MAX_REDIRECTS = 5;
 
 let entry: CacheEntry | null = null;
 let inFlight: Promise<Catalog> | null = null;
@@ -56,34 +66,54 @@ function redactTarget(target: string): string {
     }
 }
 
-async function loadOnce(target: string, etag: string | null): Promise<{ raw: unknown; etag: string | null } | 'not-modified'> {
+async function loadOnce(
+    target: string,
+    validator: Validator | null
+): Promise<{ raw: unknown; etag: string | null; url: string } | 'not-modified'> {
     const localPath = asLocalPath(target);
     if (localPath) {
-        return { raw: JSON.parse(await readFile(localPath, 'utf8')), etag: null };
+        return { raw: JSON.parse(await readFile(localPath, 'utf8')), etag: null, url: target };
     }
 
-    const headers: Record<string, string> = { accept: 'application/json' };
-    if (etag) headers['if-none-match'] = etag;
+    // Redirects are followed by hand so the cached validator only reaches the
+    // URL that issued it. With `redirect: 'follow'` the header would travel down
+    // the whole chain, and a new redirect destination could answer 304 to
+    // another source's ETag, keeping that source's catalog as fresh.
+    const signal = AbortSignal.timeout(config.catalog.fetchTimeoutMs);
+    let url = target;
+    for (let hop = 0; ; hop += 1) {
+        const conditional = validator !== null && validator.url === url;
+        const headers: Record<string, string> = { accept: 'application/json' };
+        if (conditional) headers['if-none-match'] = validator.etag;
 
-    const res = await fetch(target, {
-        headers,
-        signal: AbortSignal.timeout(config.catalog.fetchTimeoutMs),
-        redirect: 'follow'
-    });
+        const res = await fetch(url, { headers, signal, redirect: 'manual' });
 
-    if (res.status === 304) return 'not-modified';
-    if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+        const location = res.headers.get('location');
+        if (res.status >= 300 && res.status < 400 && res.status !== 304 && location) {
+            await res.body?.cancel();
+            if (hop >= MAX_REDIRECTS) throw new Error(`too many redirects (more than ${MAX_REDIRECTS})`);
+            url = new URL(location, url).toString();
+            continue;
+        }
 
-    return { raw: await res.json(), etag: res.headers.get('etag') };
+        if (res.status === 304) {
+            await res.body?.cancel();
+            if (!conditional) throw new Error('HTTP 304 for a request without a matching validator');
+            return 'not-modified';
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+
+        return { raw: await res.json(), etag: res.headers.get('etag'), url };
+    }
 }
 
-async function loadWithRetry(target: string, etag: string | null) {
+async function loadWithRetry(target: string, validator: Validator | null) {
     const attempts = Math.max(0, config.catalog.fetchRetries) + 1;
     let lastFailure: unknown;
 
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
         try {
-            return await loadOnce(target, etag);
+            return await loadOnce(target, validator);
         } catch (err) {
             lastFailure = err;
             if (attempt === attempts) break;
@@ -107,7 +137,9 @@ async function refresh(): Promise<Catalog> {
     for (const target of targets) {
         try {
             const cached = entry?.target === target ? entry : null;
-            const result = await loadWithRetry(target, cached?.etag ?? null);
+            const validator =
+                cached?.etag && cached.etagUrl ? { etag: cached.etag, url: cached.etagUrl } : null;
+            const result = await loadWithRetry(target, validator);
 
             if (result === 'not-modified') {
                 if (!cached?.etag) throw new Error('HTTP 304 without a matching cached catalog');
@@ -123,6 +155,7 @@ async function refresh(): Promise<Catalog> {
                 fetchedAt: Date.now(),
                 etag: result.etag,
                 target,
+                etagUrl: result.etag ? result.url : null,
                 source: asLocalPath(target) ? 'local' : 'remote'
             };
             lastError = null;
@@ -147,7 +180,7 @@ async function refresh(): Promise<Catalog> {
 
     try {
         const catalog = parseCatalog(SNAPSHOT);
-        entry = { catalog, fetchedAt: Date.now(), etag: null, target: null, source: 'snapshot' };
+        entry = { catalog, fetchedAt: Date.now(), etag: null, target: null, etagUrl: null, source: 'snapshot' };
         log.warn('serving bundled snapshot', { items: catalog.items.length });
         return catalog;
     } catch (err) {
